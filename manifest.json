@@ -1,39 +1,28 @@
 {
   "name": "aalogin",
-  "version": "0.0.1",
-  "manifest_version": 2,
-  "description": "Aliyun Auto Login Extension",
+  "version": "0.0.3",
+  "manifest_version": 3,
+  "description": "Auto-login extension for Aliyun RAM sub-accounts",
   "icons": {
     "16": "icons/icon-16.png",
+    "64": "icons/icon-64.png",
     "128": "icons/icon-128.png"
   },
-  "background": {
-    "scripts": [
-      "scripts/background.js"
-    ]
-  },
-  "permissions": [
-    "activeTab",
-    "storage",
-    "http://*.aliyun.com/*",
-    "https://*.aliyun.com/*"
-  ],
+  "permissions": ["storage"],
   "content_scripts": [
     {
       "matches": [
-        "https://signin.aliyun.com/login.htm",
         "https://signin.aliyun.com/login.htm*",
         "https://signin.aliyun.com/*/login.htm*",
-        "https://passport.aliyun.com/mini_login.htm*"
+        "https://passport.aliyun.com/mini_login.htm*",
+        "https://passport.aliyun.com/havanaone/login/login.htm*"
       ],
-      "js": [
-        "scripts/contentscript.js"
-      ],
+      "js": ["scripts/contentscript.js"],
       "run_at": "document_end",
       "all_frames": true
     }
   ],
-  "browser_action": {
+  "action": {
     "default_icon": {
       "19": "icons/icon-19.png",
       "38": "icons/icon-38.png"
@@ -42,4 +31,3 @@
     "default_popup": "popup.html"
   }
 }
-
