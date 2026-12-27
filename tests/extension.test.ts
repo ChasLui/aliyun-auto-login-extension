@@ -9,6 +9,7 @@ import {
   matchesAnyPattern,
   matchesChromePattern,
 } from "../scripts/lib/match-pattern";
+import { validateCiWorkflowSource } from "../scripts/verify-extension";
 import {
   AUTO_LOGIN_COOLDOWN_MS,
   extractPageTenant,
@@ -1370,5 +1371,74 @@ describe("build and dist artifacts", () => {
         expect(firstHash).toBe(secondHash);
       });
     });
+  });
+});
+
+describe("validateCiWorkflowSource", () => {
+  test("accepts the repository workflow file with zero findings", () => {
+    const workflowPath = path.resolve(
+      import.meta.dir,
+      "..",
+      ".github",
+      "workflows",
+      "ci.yml",
+    );
+    const yamlText = readFileSync(workflowPath, "utf8");
+    expect(validateCiWorkflowSource(yamlText)).toEqual([]);
+  });
+
+  test("rejects unpinned actions, missing security controls, and duplicate triggers", () => {
+    const insecureWorkflow = `
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "latest"
+`;
+    const failures = validateCiWorkflowSource(insecureWorkflow);
+    expect(failures.some((item) => item.includes("permissions"))).toBe(true);
+    expect(failures.some((item) => item.includes("concurrency"))).toBe(true);
+    expect(failures.some((item) => item.includes("on.push.branches"))).toBe(
+      true,
+    );
+    expect(failures.some((item) => item.includes("timeout-minutes"))).toBe(
+      true,
+    );
+    expect(failures.some((item) => item.includes("actions/checkout@v4"))).toBe(
+      true,
+    );
+    expect(failures.some((item) => item.includes("bun-version"))).toBe(true);
+  });
+
+  test("rejects checkout step without persist-credentials false", () => {
+    const workflowMissingPersistFalse = `
+name: CI
+on:
+  push:
+    branches:
+      - master
+permissions:
+  contents: read
+concurrency:
+  group: ci-master
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+`;
+    const failures = validateCiWorkflowSource(workflowMissingPersistFalse);
+    expect(failures.some((item) => item.includes("persist-credentials"))).toBe(
+      true,
+    );
   });
 });
