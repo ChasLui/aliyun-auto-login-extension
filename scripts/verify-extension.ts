@@ -85,9 +85,23 @@ async function readPngDimensions(
 function checkDependencies(failures: string[]): void {
   const packageJsonPath = path.join(projectRoot, "package.json");
   const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as {
+    engines?: {
+      bun?: string;
+    };
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
   };
+  const bunEngine = packageJson.engines?.bun;
+  if (
+    typeof bunEngine !== "string" ||
+    bunEngine.trim().length === 0 ||
+    bunEngine === "latest" ||
+    bunEngine === "*"
+  ) {
+    failures.push(
+      `package.json engines.bun must be pinned, got "${String(bunEngine)}"`,
+    );
+  }
   for (const sectionName of ["dependencies", "devDependencies"] as const) {
     const section = packageJson[sectionName];
     if (!section) {
@@ -560,12 +574,189 @@ function checkPrivacyHygiene(failures: string[]): void {
   }
 }
 
+interface WorkflowStepShape {
+  uses?: unknown;
+  with?: unknown;
+}
+
+interface WorkflowJobShape {
+  "timeout-minutes"?: unknown;
+  steps?: unknown;
+}
+
+interface WorkflowShape {
+  on?: unknown;
+  permissions?: unknown;
+  concurrency?: unknown;
+  jobs?: unknown;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const fullCommitShaUsesRegex = /^[^@\s]+@[0-9a-f]{40}$/;
+
+export function validateCiWorkflowSource(yamlText: string): string[] {
+  const failures: string[] = [];
+  let parsed: unknown;
+  try {
+    parsed = Bun.YAML.parse(yamlText);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return [`.github/workflows/ci.yml failed to parse as YAML: ${message}`];
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return [".github/workflows/ci.yml root value must be a mapping"];
+  }
+
+  const workflow = parsed as WorkflowShape;
+  const permissions = workflow.permissions;
+  if (
+    permissions === "write-all" ||
+    permissions === "read-all" ||
+    !isPlainRecord(permissions) ||
+    Object.keys(permissions).length === 0
+  ) {
+    failures.push(
+      '.github/workflows/ci.yml must declare explicit least-privilege top-level "permissions" mapping',
+    );
+  } else {
+    for (const [scope, level] of Object.entries(permissions)) {
+      if (level !== "read" && level !== "none") {
+        failures.push(
+          `.github/workflows/ci.yml permission "${scope}" must be "read" or "none", got ${JSON.stringify(level)}`,
+        );
+      }
+    }
+    if (permissions.contents !== "read") {
+      failures.push(
+        '.github/workflows/ci.yml must declare permissions.contents as "read"',
+      );
+    }
+  }
+
+  const concurrency = workflow.concurrency;
+  if (!isPlainRecord(concurrency)) {
+    failures.push(
+      '.github/workflows/ci.yml must declare top-level "concurrency" mapping',
+    );
+  } else {
+    const groupValue = concurrency.group;
+    if (typeof groupValue !== "string" || groupValue.trim().length === 0) {
+      failures.push(
+        ".github/workflows/ci.yml concurrency.group must be a non-empty string",
+      );
+    }
+    if (concurrency["cancel-in-progress"] !== true) {
+      failures.push(
+        ".github/workflows/ci.yml concurrency.cancel-in-progress must be true",
+      );
+    }
+  }
+
+  const triggers = workflow.on;
+  if (
+    isPlainRecord(triggers) &&
+    "push" in triggers &&
+    "pull_request" in triggers
+  ) {
+    const pushTrigger = triggers.push;
+    const branches = isPlainRecord(pushTrigger) ? pushTrigger.branches : null;
+    if (!Array.isArray(branches) || branches.length === 0) {
+      failures.push(
+        '.github/workflows/ci.yml "on.push.branches" must be non-empty when combined with "pull_request"',
+      );
+    }
+  }
+
+  const jobs = workflow.jobs;
+  if (!isPlainRecord(jobs) || Object.keys(jobs).length === 0) {
+    failures.push(".github/workflows/ci.yml must define at least one job");
+    return failures;
+  }
+
+  for (const [jobName, rawJob] of Object.entries(jobs)) {
+    if (!isPlainRecord(rawJob)) {
+      failures.push(
+        `.github/workflows/ci.yml job "${jobName}" must be a mapping`,
+      );
+      continue;
+    }
+    const job = rawJob as WorkflowJobShape;
+    const timeoutMinutes = job["timeout-minutes"];
+    if (
+      typeof timeoutMinutes !== "number" ||
+      !Number.isFinite(timeoutMinutes) ||
+      timeoutMinutes <= 0 ||
+      timeoutMinutes > 60
+    ) {
+      failures.push(
+        `.github/workflows/ci.yml job "${jobName}" must set timeout-minutes in (0, 60]`,
+      );
+    }
+    if (!Array.isArray(job.steps)) {
+      continue;
+    }
+    for (const [stepIndex, rawStep] of job.steps.entries()) {
+      if (!isPlainRecord(rawStep)) {
+        continue;
+      }
+      const step = rawStep as WorkflowStepShape;
+      if (typeof step.uses !== "string") {
+        continue;
+      }
+      const usesValue = step.uses;
+      if (!fullCommitShaUsesRegex.test(usesValue)) {
+        failures.push(
+          `.github/workflows/ci.yml job "${jobName}" step ${stepIndex} uses unpinned action "${usesValue}"`,
+        );
+      }
+      const stepWith = isPlainRecord(step.with) ? step.with : null;
+      if (usesValue.startsWith("actions/checkout@")) {
+        if (stepWith?.["persist-credentials"] !== false) {
+          failures.push(
+            `.github/workflows/ci.yml job "${jobName}" step ${stepIndex} actions/checkout must set persist-credentials: false`,
+          );
+        }
+      }
+      if (usesValue.startsWith("oven-sh/setup-bun@")) {
+        const bunVersion = stepWith?.["bun-version"];
+        if (
+          typeof bunVersion !== "string" ||
+          bunVersion.trim().length === 0 ||
+          bunVersion === "latest" ||
+          bunVersion === "*"
+        ) {
+          failures.push(
+            `.github/workflows/ci.yml job "${jobName}" step ${stepIndex} oven-sh/setup-bun must pin bun-version`,
+          );
+        }
+      }
+    }
+  }
+
+  return failures;
+}
+
+function checkCiWorkflow(failures: string[]): void {
+  const workflowPath = path.join(projectRoot, ".github", "workflows", "ci.yml");
+  if (!existsSync(workflowPath)) {
+    failures.push("Missing .github/workflows/ci.yml");
+    return;
+  }
+  const yamlText = readFileSync(workflowPath, "utf8");
+  failures.push(...validateCiWorkflowSource(yamlText));
+}
+
 export async function verifyExtension(): Promise<void> {
   const failures: string[] = [];
   checkDependencies(failures);
   checkZeroComments(failures);
   checkPrivacyHygiene(failures);
   checkHtmlCsp(failures);
+  checkCiWorkflow(failures);
   await Promise.all([
     checkManifestAndContracts(failures),
     checkBundleHygieneAndZip(failures),
